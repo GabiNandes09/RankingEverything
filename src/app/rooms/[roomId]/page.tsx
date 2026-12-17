@@ -19,6 +19,16 @@ import {
   useRoomMembership,
 } from "@/lib/rooms";
 import { formatEventDate } from "@/lib/format";
+import {
+  closeSeasonNow,
+  formatSeasonLastDay,
+  formatTimeLeft,
+  seasonSummary,
+  useSeasonStatus,
+  useSeasons,
+  type Season,
+  type SeasonStatus,
+} from "@/lib/seasons";
 import { BackLink } from "@/components/ui/PageHeader";
 import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Input";
@@ -46,10 +56,29 @@ export default function RoomPage() {
   const canAccess = !!member || isMaster;
 
   const { room, loading: roomLoading, error } = useRoom(roomId, canAccess);
-  const { items, loading: itemsLoading } = useItems(canAccess ? roomId : undefined);
-  const itemIds = useMemo(() => items.map((i) => i.id), [items]);
-  const votesByItem = useAllItemVotes(canAccess ? roomId : undefined, itemIds);
+  const { seasons, loading: seasonsLoading } = useSeasons(canAccess ? roomId : undefined);
 
+  // `null` = the room's current season. Rooms created before seasons existed
+  // have no current season: they show every item, as before.
+  const [selectedSeasonId, setSelectedSeasonId] = useState<string | null>(null);
+  const currentSeasonId = room?.currentSeasonId ?? null;
+  const viewSeasonId = selectedSeasonId ?? currentSeasonId;
+  const viewSeason = seasons.find((s) => s.id === viewSeasonId) ?? null;
+  const seasonStatus = useSeasonStatus(viewSeason);
+
+  const { items, loading: itemsLoading } = useItems(
+    canAccess ? roomId : undefined,
+    room ? viewSeasonId : undefined,
+  );
+  const itemIds = useMemo(() => items.map((i) => i.id), [items]);
+  // A season that already ended can't change anymore: read its votes once.
+  const votesByItem = useAllItemVotes(
+    canAccess ? roomId : undefined,
+    itemIds,
+    seasonStatus.phase !== "ended",
+  );
+
+  const [seasonError, setSeasonError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [showCode, setShowCode] = useState(false);
   const [view, setView] = useState<"shared" | "personal">("shared");
@@ -104,7 +133,7 @@ export default function RoomPage() {
     return <PageLoading label="Entrando na sala..." />;
   }
 
-  if (roomLoading || itemsLoading) {
+  if (roomLoading || seasonsLoading) {
     return <PageLoading />;
   }
 
@@ -136,6 +165,10 @@ export default function RoomPage() {
   const canManageItems = member?.role === "owner" || member?.role === "admin" || isMaster;
   const canRenameRoom = canManageItems;
   const canDeleteRoom = member?.role === "owner" || isMaster;
+  const isOwner = member?.role === "owner" || isMaster;
+  const isViewingCurrent = viewSeasonId === currentSeasonId;
+  const canAddItems = canManageItems && isViewingCurrent && seasonStatus.acceptsItems;
+  const scale = viewSeason?.ratingScale ?? room.ratingScale;
   const inviteLink =
     typeof window !== "undefined" ? `${window.location.origin}/rooms/${room.id}` : "";
 
@@ -184,6 +217,21 @@ export default function RoomPage() {
       router.push("/rooms");
     } catch {
       setNameError("Não foi possível excluir a sala.");
+    }
+  }
+
+  async function handleCloseSeason() {
+    if (!viewSeason) return;
+    const ok = await confirm(
+      `Os itens e votos da temporada ${viewSeason.name} ficam guardados no histórico, só pra leitura. Depois você inicia a próxima.`,
+      { title: "Encerrar temporada agora?", confirmLabel: "Encerrar", danger: true },
+    );
+    if (!ok) return;
+    setSeasonError(null);
+    try {
+      await closeSeasonNow(roomId, viewSeason.id);
+    } catch {
+      setSeasonError("Não foi possível encerrar a temporada.");
     }
   }
 
@@ -274,6 +322,20 @@ export default function RoomPage() {
         </p>
       </div>
 
+      <SeasonPanel
+        roomId={roomId}
+        seasons={seasons}
+        currentSeasonId={currentSeasonId}
+        viewSeasonId={viewSeasonId}
+        viewSeason={viewSeason}
+        status={seasonStatus}
+        isOwner={isOwner}
+        isViewingCurrent={isViewingCurrent}
+        error={seasonError}
+        onSelect={(id) => setSelectedSeasonId(id === currentSeasonId ? null : id)}
+        onClose={handleCloseSeason}
+      />
+
       <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-background-elevated px-3.5 py-2.5 text-sm">
         <span className="text-muted">Código:</span>
         <span className="font-mono text-base font-semibold tracking-[0.3em] text-gold">
@@ -299,7 +361,7 @@ export default function RoomPage() {
           </ToggleButton>
         </div>
 
-        {canManageItems && (
+        {canAddItems && (
           <Button href={`/rooms/${roomId}/items/new`} size="sm" icon={<span aria-hidden>+</span>}>
             Adicionar item
           </Button>
@@ -322,21 +384,25 @@ export default function RoomPage() {
       </div>
 
       <div className="flex flex-col gap-2.5">
-        {items.length === 0 && (
+        {itemsLoading && <p className="py-8 text-center text-sm text-muted">Carregando itens...</p>}
+
+        {!itemsLoading && items.length === 0 && (
           <div className="flex flex-1 flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-border py-16 text-center">
             <span className="text-4xl" aria-hidden>
               🎞️
             </span>
             <p className="font-medium text-foreground">Nenhum item ainda</p>
             <p className="max-w-xs text-sm text-muted">
-              {canManageItems
+              {canAddItems
                 ? 'Clique em "Adicionar item" pra começar.'
-                : "O dono ou um admin ainda não adicionou itens."}
+                : canManageItems
+                  ? "Essa temporada não aceita novos itens."
+                  : "O dono ou um admin ainda não adicionou itens."}
             </p>
           </div>
         )}
 
-        {items.length > 0 && ranking.length === 0 && (
+        {!itemsLoading && items.length > 0 && ranking.length === 0 && (
           <p className="py-8 text-center text-sm text-muted">
             {view === "personal"
               ? "Você ainda não votou em nenhum item (com esse filtro)."
@@ -376,7 +442,7 @@ export default function RoomPage() {
               {average != null ? (
                 <>
                   <StarRating
-                    value={toStars(average, room.ratingScale)}
+                    value={toStars(average, scale)}
                     readOnly
                     size="sm"
                   />
@@ -393,6 +459,146 @@ export default function RoomPage() {
           </Link>
         ))}
       </div>
+    </div>
+  );
+}
+
+const SOON_MS = 7 * 24 * 60 * 60 * 1000;
+
+interface SeasonPanelProps {
+  roomId: string;
+  seasons: Season[];
+  currentSeasonId: string | null;
+  viewSeasonId: string | null;
+  viewSeason: Season | null;
+  status: SeasonStatus;
+  isOwner: boolean;
+  isViewingCurrent: boolean;
+  error: string | null;
+  onSelect: (seasonId: string) => void;
+  onClose: () => void;
+}
+
+// Season selector, status chip, notices and owner actions. A room without a
+// current season is a legacy one: only the owner sees an invitation to turn
+// seasons on.
+function SeasonPanel({
+  roomId,
+  seasons,
+  currentSeasonId,
+  viewSeasonId,
+  viewSeason,
+  status,
+  isOwner,
+  isViewingCurrent,
+  error,
+  onSelect,
+  onClose,
+}: SeasonPanelProps) {
+  if (!currentSeasonId) {
+    if (!isOwner) return null;
+    return (
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-gold/30 bg-gold/5 px-3.5 py-3 text-sm">
+        <p className="min-w-0 flex-1 text-muted">
+          📅 <span className="text-foreground">Temporadas:</span> encerre o ano da sala sem perder o
+          histórico. Os itens atuais entram na primeira temporada.
+        </p>
+        <Button href={`/rooms/${roomId}/seasons/new`} size="sm">
+          Ativar temporadas
+        </Button>
+      </div>
+    );
+  }
+
+  const endsAtMs = viewSeason?.endsAt?.toMillis() ?? null;
+  const showSoon =
+    isOwner &&
+    isViewingCurrent &&
+    status.phase === "active" &&
+    status.msUntilEnd != null &&
+    status.msUntilEnd <= SOON_MS;
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <select
+          value={viewSeasonId ?? ""}
+          onChange={(event) => onSelect(event.target.value)}
+          aria-label="Temporada"
+          className="h-9 rounded-xl border border-border bg-background-elevated-2 px-3 text-sm text-foreground outline-none transition-colors focus:border-gold/50"
+        >
+          {seasons.map((s) => (
+            <option key={s.id} value={s.id}>
+              {s.name}
+              {s.id === currentSeasonId ? " (atual)" : ""}
+            </option>
+          ))}
+        </select>
+        <span className="text-sm text-muted">{seasonSummary(viewSeason, status)}</span>
+
+        {isOwner && isViewingCurrent && viewSeason && (
+          <div className="ml-auto flex gap-2">
+            {status.phase === "ended" ? (
+              <>
+                <Button variant="secondary" size="sm" href={`/rooms/${roomId}/seasons/edit`}>
+                  Reabrir
+                </Button>
+                <Button size="sm" href={`/rooms/${roomId}/seasons/new`}>
+                  Iniciar nova temporada
+                </Button>
+              </>
+            ) : (
+              <>
+                <Button variant="secondary" size="sm" href={`/rooms/${roomId}/seasons/edit`}>
+                  Editar fim
+                </Button>
+                <Button variant="secondary" size="sm" onClick={onClose}>
+                  Encerrar agora
+                </Button>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+
+      {!isViewingCurrent && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-background-elevated px-3.5 py-2.5 text-sm text-muted">
+          <span>📚 Você está vendo uma temporada anterior, só pra leitura.</span>
+          <button
+            type="button"
+            onClick={() => currentSeasonId && onSelect(currentSeasonId)}
+            className="font-medium text-gold hover:underline"
+          >
+            Ver a temporada atual
+          </button>
+        </div>
+      )}
+
+      {isViewingCurrent && status.phase === "ended" && (
+        <div className="rounded-xl border border-border bg-background-elevated px-3.5 py-2.5 text-sm text-muted">
+          🏁 Temporada encerrada.
+          {isOwner && " Quando quiser, inicie a próxima."}
+        </div>
+      )}
+
+      {isViewingCurrent &&
+        status.phase === "final-vote" &&
+        endsAtMs != null &&
+        status.msUntilVoteEnd != null && (
+          <div className="rounded-xl border border-gold/30 bg-gold/5 px-3.5 py-2.5 text-sm text-muted">
+            🗳️ Votação final: a temporada terminou em {formatSeasonLastDay(endsAtMs)}, mas ainda dá
+            pra votar por {formatTimeLeft(status.msUntilVoteEnd)}. Novos itens não entram mais.
+          </div>
+        )}
+
+      {showSoon && endsAtMs != null && status.msUntilEnd != null && (
+        <div className="rounded-xl border border-gold/30 bg-gold/5 px-3.5 py-2.5 text-sm text-muted">
+          ⏳ Falta pouco: a temporada termina em {formatTimeLeft(status.msUntilEnd)} (
+          {formatSeasonLastDay(endsAtMs)}). Quer estender ou já preparar a próxima?
+        </div>
+      )}
+
+      {error && <p className="text-sm text-danger">{error}</p>}
     </div>
   );
 }

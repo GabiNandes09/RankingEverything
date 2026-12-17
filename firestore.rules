@@ -38,6 +38,51 @@ service cloud.firestore {
       return isMember(roomId) && memberDoc(roomId).data.role in roles;
     }
 
+    // --- Seasons ---------------------------------------------------------
+    // A room without `currentSeasonId` is a legacy room (created before
+    // seasons existed): none of the season checks apply to it. `.get(k, null)`
+    // is used because reading a missing field with `.field` throws in rules.
+    // The season's state is derived from its dates using the server clock
+    // (request.time) — nothing needs to be written when a season expires.
+
+    function currentSeasonOf(roomId) {
+      return roomData(roomId).get('currentSeasonId', null);
+    }
+
+    function seasonData(roomId, seasonId) {
+      return get(/databases/$(database)/documents/rooms/$(roomId)/seasons/$(seasonId)).data;
+    }
+
+    // Items can be added/edited/deleted only while the season is active
+    // (not manually closed, and before its end limit).
+    function seasonAcceptsItems(roomId, seasonId) {
+      return seasonData(roomId, seasonId).endedAt == null
+        && (seasonData(roomId, seasonId).endsAt == null
+            || request.time < seasonData(roomId, seasonId).endsAt);
+    }
+
+    // Votes are also accepted during the grace period after the end limit.
+    function seasonAcceptsVotes(roomId, seasonId) {
+      return seasonData(roomId, seasonId).endedAt == null
+        && (seasonData(roomId, seasonId).endsAt == null
+            || request.time < seasonData(roomId, seasonId).endsAt
+                + duration.value(seasonData(roomId, seasonId).voteGraceDays, 'd'));
+    }
+
+    // Item writes (edit/delete): legacy rooms and items without a season are
+    // unrestricted; otherwise the item's season must still accept items.
+    function itemSeasonAcceptsItems(roomId, itemData) {
+      return currentSeasonOf(roomId) == null
+        || itemData.get('seasonId', null) == null
+        || seasonAcceptsItems(roomId, itemData.seasonId);
+    }
+
+    function itemAcceptsVotes(roomId, itemId) {
+      return get(/databases/$(database)/documents/rooms/$(roomId)/items/$(itemId)).data.get('seasonId', null) == null
+        || seasonAcceptsVotes(roomId,
+             get(/databases/$(database)/documents/rooms/$(roomId)/items/$(itemId)).data.seasonId);
+    }
+
     match /users/{uid} {
       allow read: if isSignedIn();
       allow create: if isSignedIn() && request.auth.uid == uid;
@@ -108,17 +153,42 @@ service cloud.firestore {
           || roleIn(roomId, ["owner"]) || isMaster();
       }
 
+      // Closed seasons are read-only. New items must carry the room's current
+      // season id and that season must still accept items; an item's
+      // seasonId can't be changed afterwards — except while the room is still
+      // legacy, when the owner "turns on seasons" and stamps existing items.
       match /items/{itemId} {
         allow read: if isSignedIn() && (isMember(roomId) || isMaster());
-        allow create: if roleIn(roomId, ["owner", "admin"]) || isMaster();
-        allow update, delete: if roleIn(roomId, ["owner", "admin"]) || isMaster();
+        allow create: if (roleIn(roomId, ["owner", "admin"]) || isMaster())
+          && (currentSeasonOf(roomId) == null
+              || (request.resource.data.get('seasonId', null) == currentSeasonOf(roomId)
+                  && seasonAcceptsItems(roomId, currentSeasonOf(roomId))));
+        allow update: if (roleIn(roomId, ["owner", "admin"]) || isMaster())
+          && (currentSeasonOf(roomId) == null
+              || (request.resource.data.get('seasonId', null) == resource.data.get('seasonId', null)
+                  && itemSeasonAcceptsItems(roomId, resource.data)));
+        allow delete: if (roleIn(roomId, ["owner", "admin"]) || isMaster())
+          && itemSeasonAcceptsItems(roomId, resource.data);
 
         match /votes/{voteId} {
           allow read: if isSignedIn() && (isMember(roomId) || isMaster());
           allow create, update: if isSignedIn() && request.auth.uid == voteId
-            && (isMember(roomId) || isMaster());
+            && (isMember(roomId) || isMaster())
+            && itemAcceptsVotes(roomId, itemId);
           allow delete: if false;
         }
+      }
+
+      // Only the owner (or master) manages seasons, and only the room's
+      // current season can be changed — and only its end/closing fields.
+      match /seasons/{seasonId} {
+        allow read: if isSignedIn() && (isMember(roomId) || isMaster());
+        allow create: if roleIn(roomId, ["owner"]) || isMaster();
+        allow update: if (roleIn(roomId, ["owner"]) || isMaster())
+          && seasonId == currentSeasonOf(roomId)
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(["endsAt", "endedAt", "voteGraceDays", "updatedAt"]);
+        allow delete: if false;
       }
     }
   }

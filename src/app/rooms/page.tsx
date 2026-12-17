@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useEffect } from "react";
 import { useAuth } from "@/lib/auth-context";
 import { useMyRooms, useRoomCounts, type MemberRole, type MyRoom } from "@/lib/rooms";
+import { seasonSummary, useSeason, useSeasonStatus } from "@/lib/seasons";
 import { Avatar } from "@/components/ui/Avatar";
 import { Button } from "@/components/ui/Button";
 import { EmptyState } from "@/components/ui/EmptyState";
@@ -84,7 +85,10 @@ export default function RoomsPage() {
 }
 
 function RoomListItem({ room }: { room: MyRoom }) {
-  const { itemCount, memberCount } = useRoomCounts(room.id);
+  const { itemCount, memberCount, currentSeasonId } = useRoomCounts(room.id);
+  const season = useSeason(room.id, currentSeasonId);
+  const seasonStatus = useSeasonStatus(season);
+  const summary = seasonSummary(season, seasonStatus);
 
   return (
     <Link
@@ -94,6 +98,7 @@ function RoomListItem({ room }: { room: MyRoom }) {
       <div className="min-w-0">
         <p className="truncate font-medium text-foreground">{room.name}</p>
         <p className="text-sm text-muted">{room.category}</p>
+        {summary && <p className="text-xs text-gold/80">📅 {summary}</p>}
         <p className="mt-1 text-xs text-muted">
           🎞️ {itemCount ?? "…"} {itemCount === 1 ? "item" : "itens"} · 👥{" "}
           {memberCount ?? "…"} {memberCount === 1 ? "participante" : "participantes"}

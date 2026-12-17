@@ -4,6 +4,12 @@ import { useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
 import { useAuth } from "@/lib/auth-context";
 import { createRoom, type RatingScale } from "@/lib/rooms";
+import {
+  defaultSeasonFormValues,
+  resolveSeasonForm,
+  type SeasonFormValues,
+} from "@/lib/seasons";
+import { SeasonFields } from "@/components/SeasonFields";
 import { BackLink, PageTitle } from "@/components/ui/PageHeader";
 import { Button } from "@/components/ui/Button";
 import { Field, Input } from "@/components/ui/Input";
@@ -16,6 +22,7 @@ export default function NewRoomPage() {
   const [name, setName] = useState("");
   const [category, setCategory] = useState("Filmes");
   const [ratingScale, setRatingScale] = useState<RatingScale>("0-10");
+  const [season, setSeason] = useState<SeasonFormValues>(() => defaultSeasonFormValues());
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -32,10 +39,18 @@ export default function NewRoomPage() {
     setSubmitting(true);
     setError(null);
     try {
+      const resolved = resolveSeasonForm(season);
+      if (!resolved.ok) {
+        setError(resolved.error);
+        setSubmitting(false);
+        return;
+      }
+
       const roomId = await createRoom(user, {
         name: name.trim(),
         category: category.trim(),
         ratingScale,
+        season: resolved,
       });
       router.push(`/rooms/${roomId}`);
     } catch {
@@ -91,6 +106,15 @@ export default function NewRoomPage() {
             description="Meia estrela"
           />
         </fieldset>
+
+        <div className="flex flex-col gap-1">
+          <h2 className="font-marquee text-lg text-foreground">Primeira temporada</h2>
+          <p className="text-xs text-muted">
+            Uma temporada é um ciclo da sala (ex: um ano). Quando ela termina, o ranking é
+            arquivado e você inicia uma nova, sem perder o histórico.
+          </p>
+        </div>
+        <SeasonFields values={season} onChange={setSeason} />
 
         {error && <p className="text-sm text-danger">{error}</p>}
 

@@ -4,7 +4,8 @@ import { useParams, useRouter } from "next/navigation";
 import { useEffect } from "react";
 import { useAuth } from "@/lib/auth-context";
 import { addItem } from "@/lib/items";
-import { useRoomMembership } from "@/lib/rooms";
+import { useRoom, useRoomMembership } from "@/lib/rooms";
+import { useSeasonStatus, useSeasons } from "@/lib/seasons";
 import { BackLink, PageTitle } from "@/components/ui/PageHeader";
 import { ItemForm, type ItemFormValues } from "@/components/ItemForm";
 import { PageLoading } from "@/components/ui/Spinner";
@@ -14,6 +15,15 @@ export default function NewItemPage() {
   const { user, loading: authLoading, isMaster } = useAuth();
   const router = useRouter();
   const { member, loading: memberLoading } = useRoomMembership(roomId, user?.uid);
+  const canAccess = !!member || isMaster;
+  const { room, loading: roomLoading } = useRoom(roomId, canAccess);
+  const { seasons, loading: seasonsLoading } = useSeasons(canAccess ? roomId : undefined);
+
+  // New items always go into the room's current season, and only while it
+  // still accepts items (a room without seasons accepts them freely).
+  const currentSeasonId = room?.currentSeasonId ?? null;
+  const currentSeason = seasons.find((s) => s.id === currentSeasonId) ?? null;
+  const seasonStatus = useSeasonStatus(currentSeason);
 
   useEffect(() => {
     if (!authLoading && !user) {
@@ -21,21 +31,24 @@ export default function NewItemPage() {
     }
   }, [authLoading, user, router]);
 
-  const canAdd = member?.role === "owner" || member?.role === "admin" || isMaster;
+  const canAdd =
+    (member?.role === "owner" || member?.role === "admin" || isMaster) &&
+    seasonStatus.acceptsItems;
+  const loading = authLoading || memberLoading || roomLoading || seasonsLoading;
 
   useEffect(() => {
-    if (!authLoading && !memberLoading && !canAdd) {
+    if (!loading && !canAdd) {
       router.replace(`/rooms/${roomId}`);
     }
-  }, [authLoading, memberLoading, canAdd, roomId, router]);
+  }, [loading, canAdd, roomId, router]);
 
-  if (authLoading || memberLoading || !user || !canAdd) {
+  if (loading || !user || !canAdd) {
     return <PageLoading />;
   }
 
   async function handleSubmit(values: ItemFormValues) {
     if (!user) return;
-    await addItem(roomId, user, values);
+    await addItem(roomId, user, values, currentSeasonId);
     router.push(`/rooms/${roomId}`);
   }
 

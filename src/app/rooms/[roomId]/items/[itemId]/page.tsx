@@ -10,12 +10,13 @@ import { db } from "@/lib/firebase";
 import {
   castVote,
   deleteItem,
+  useItem,
   useItemVotes,
-  useItems,
   useMyVote,
   type VoteStatus,
 } from "@/lib/items";
 import { useRoom, useRoomMembership, type RoomMember } from "@/lib/rooms";
+import { formatTimeLeft, useSeasonStatus, useSeasons } from "@/lib/seasons";
 import { formatEventDate } from "@/lib/format";
 import { Avatar } from "@/components/ui/Avatar";
 import { BackLink } from "@/components/ui/PageHeader";
@@ -50,11 +51,17 @@ export default function ItemPage() {
 
   const { room, loading: roomLoading } = useRoom(roomId);
   const { member, loading: memberLoading } = useRoomMembership(roomId, user?.uid);
-  const { items, loading: itemsLoading } = useItems(roomId);
+  const { item, loading: itemsLoading } = useItem(roomId, itemId);
+  const { seasons, loading: seasonsLoading } = useSeasons(roomId);
   const { votes, loading: votesLoading } = useItemVotes(roomId, itemId);
   const { vote: myVote } = useMyVote(roomId, itemId, user?.uid);
 
-  const item = useMemo(() => items.find((i) => i.id === itemId) ?? null, [items, itemId]);
+  // Items of legacy rooms have no season: they're always editable/votable.
+  const season = useMemo(
+    () => (item?.seasonId ? (seasons.find((s) => s.id === item.seasonId) ?? null) : null),
+    [item, seasons],
+  );
+  const seasonStatus = useSeasonStatus(season);
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -80,8 +87,13 @@ export default function ItemPage() {
     return unsubscribe;
   }, [roomId]);
 
-  const loading = authLoading || roomLoading || memberLoading || itemsLoading || votesLoading;
-  const canManage = member?.role === "owner" || member?.role === "admin" || isMaster;
+  const loading =
+    authLoading || roomLoading || memberLoading || itemsLoading || seasonsLoading || votesLoading;
+  const canManage =
+    (member?.role === "owner" || member?.role === "admin" || isMaster) &&
+    seasonStatus.acceptsItems;
+  const canVote = seasonStatus.acceptsVotes;
+  const scale = season?.ratingScale ?? room?.ratingScale ?? "0-10";
 
   if (loading || !user || !room) {
     return <PageLoading />;
@@ -137,7 +149,7 @@ export default function ItemPage() {
       : null;
 
   const myStars = myVote?.status === "voted" && myVote.score != null
-    ? toStars(myVote.score, room.ratingScale)
+    ? toStars(myVote.score, scale)
     : 0;
 
   return (
@@ -162,9 +174,9 @@ export default function ItemPage() {
           <div className="mt-2 flex items-center gap-2">
             {average != null ? (
               <>
-                <StarRating value={toStars(average, room.ratingScale)} readOnly size="sm" />
+                <StarRating value={toStars(average, scale)} readOnly size="sm" />
                 <span className="text-sm text-muted">
-                  {formatScore(Number(average.toFixed(1)), room.ratingScale)} ·{" "}
+                  {formatScore(Number(average.toFixed(1)), scale)} ·{" "}
                   {votedVotes.length} voto{votedVotes.length === 1 ? "" : "s"}
                 </span>
               </>
@@ -190,54 +202,78 @@ export default function ItemPage() {
         )}
       </div>
 
-      <div className="flex flex-col items-center gap-4 rounded-2xl border border-border bg-background-elevated p-6">
-        <p className="text-sm font-medium text-muted">
-          {justVoted ? "Voto registrado! 🎉" : "Toque ou arraste pra dar sua nota"}
-        </p>
-
-        <StarRating
-          value={myStars}
-          onChange={(stars) =>
-            submitVote("voted", fromStars(stars, room.ratingScale))
-          }
-          size="xl"
-        />
-
-        {myVote?.status === "voted" && myVote.score != null && (
-          <p className="font-marquee text-2xl text-gold-gradient">
-            {formatScore(myVote.score, room.ratingScale)}
-          </p>
-        )}
-
-        <div className="flex flex-wrap justify-center gap-2">
-          <button
-            type="button"
-            disabled={submitting}
-            onClick={() => submitVote("abstained_no_participation", null)}
-            className={`h-9 rounded-full border px-3 text-xs font-medium transition-colors disabled:opacity-60 ${
-              myVote?.status === "abstained_no_participation"
-                ? "border-gold/50 bg-gold/10 text-gold"
-                : "border-border text-muted hover:text-foreground"
-            }`}
-          >
-            🙈 Não participei
-          </button>
-          <button
-            type="button"
-            disabled={submitting}
-            onClick={() => submitVote("abstained_no_vote", null)}
-            className={`h-9 rounded-full border px-3 text-xs font-medium transition-colors disabled:opacity-60 ${
-              myVote?.status === "abstained_no_vote"
-                ? "border-gold/50 bg-gold/10 text-gold"
-                : "border-border text-muted hover:text-foreground"
-            }`}
-          >
-            🤐 Não quero votar
-          </button>
+      {seasonStatus.phase === "final-vote" && seasonStatus.msUntilVoteEnd != null && (
+        <div className="rounded-xl border border-gold/30 bg-gold/5 px-3.5 py-2.5 text-sm text-muted">
+          🗳️ Votação final: dá pra votar por mais {formatTimeLeft(seasonStatus.msUntilVoteEnd)}.
         </div>
+      )}
 
-        {error && <p className="text-sm text-danger">{error}</p>}
-      </div>
+      {canVote ? (
+        <div className="flex flex-col items-center gap-4 rounded-2xl border border-border bg-background-elevated p-6">
+          <p className="text-sm font-medium text-muted">
+            {justVoted ? "Voto registrado! 🎉" : "Toque ou arraste pra dar sua nota"}
+          </p>
+
+          <StarRating
+            value={myStars}
+            onChange={(stars) => submitVote("voted", fromStars(stars, scale))}
+            size="xl"
+          />
+
+          {myVote?.status === "voted" && myVote.score != null && (
+            <p className="font-marquee text-2xl text-gold-gradient">
+              {formatScore(myVote.score, scale)}
+            </p>
+          )}
+
+          <div className="flex flex-wrap justify-center gap-2">
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => submitVote("abstained_no_participation", null)}
+              className={`h-9 rounded-full border px-3 text-xs font-medium transition-colors disabled:opacity-60 ${
+                myVote?.status === "abstained_no_participation"
+                  ? "border-gold/50 bg-gold/10 text-gold"
+                  : "border-border text-muted hover:text-foreground"
+              }`}
+            >
+              🙈 Não participei
+            </button>
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => submitVote("abstained_no_vote", null)}
+              className={`h-9 rounded-full border px-3 text-xs font-medium transition-colors disabled:opacity-60 ${
+                myVote?.status === "abstained_no_vote"
+                  ? "border-gold/50 bg-gold/10 text-gold"
+                  : "border-border text-muted hover:text-foreground"
+              }`}
+            >
+              🤐 Não quero votar
+            </button>
+          </div>
+
+          {error && <p className="text-sm text-danger">{error}</p>}
+        </div>
+      ) : (
+        <div className="flex flex-col items-center gap-2 rounded-2xl border border-border bg-background-elevated p-6 text-center">
+          <p className="text-sm font-medium text-muted">
+            🏁 Temporada {season?.name} encerrada: os votos estão travados.
+          </p>
+          {myVote?.status === "voted" && myVote.score != null && (
+            <>
+              <StarRating value={myStars} readOnly size="lg" />
+              <p className="font-marquee text-2xl text-gold-gradient">
+                {formatScore(myVote.score, scale)}
+              </p>
+            </>
+          )}
+          {myVote && myVote.status !== "voted" && (
+            <p className="text-sm text-muted">Seu voto: {STATUS_LABEL[myVote.status]}</p>
+          )}
+          {!myVote && <p className="text-sm text-muted">Você não votou nesse item.</p>}
+        </div>
+      )}
 
       <div className="flex flex-col gap-2">
         <p className="text-sm font-medium text-muted">Votos de todos os membros</p>
@@ -261,7 +297,7 @@ export default function ItemPage() {
                 </span>
               </div>
               {v.status === "voted" && v.score != null ? (
-                <StarRating value={toStars(v.score, room.ratingScale)} readOnly size="sm" />
+                <StarRating value={toStars(v.score, scale)} readOnly size="sm" />
               ) : (
                 <span className="shrink-0 text-xs text-muted">{STATUS_LABEL[v.status]}</span>
               )}

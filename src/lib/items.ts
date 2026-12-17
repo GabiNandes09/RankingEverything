@@ -3,10 +3,13 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDocs,
   onSnapshot,
+  query,
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
   type DocumentSnapshot,
   type QuerySnapshot,
   type Timestamp,
@@ -21,6 +24,8 @@ export interface RoomItem {
   title: string;
   imageUrl?: string;
   eventDate?: string; // ISO date (YYYY-MM-DD)
+  /** Season the item was added in. Missing on items of legacy rooms. */
+  seasonId?: string;
   addedBy: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
@@ -38,10 +43,12 @@ export async function addItem(
   roomId: string,
   user: User,
   input: { title: string; imageUrl?: string; eventDate?: string },
+  seasonId?: string | null,
 ): Promise<string> {
   const itemRef = doc(collection(db, "rooms", roomId, "items"));
   await setDoc(itemRef, {
     title: input.title,
+    ...(seasonId ? { seasonId } : {}),
     ...(input.imageUrl ? { imageUrl: input.imageUrl } : {}),
     ...(input.eventDate ? { eventDate: input.eventDate } : {}),
     addedBy: user.uid,
@@ -88,33 +95,69 @@ export async function castVote(
   );
 }
 
-export function useItems(roomId: string | undefined) {
-  const [items, setItems] = useState<RoomItem[]>([]);
-  const [loading, setLoading] = useState(true);
+/**
+ * Items of one season. `seasonId`:
+ * - a string: only the items of that season;
+ * - `null`: every item (legacy room without seasons);
+ * - `undefined`: not ready yet (no subscription, not loading).
+ */
+export function useItems(roomId: string | undefined, seasonId: string | null | undefined) {
+  const [state, setState] = useState<{ key: string | null; items: RoomItem[] }>({
+    key: null,
+    items: [],
+  });
 
   useEffect(() => {
-    if (!roomId) return;
+    if (!roomId || seasonId === undefined) return;
+    const key = `${roomId}/${seasonId ?? "all"}`;
 
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- resets loading when roomId changes
-    setLoading(true);
-    const unsubscribe = subscribeWithRetry<QuerySnapshot>(
-      (onNext, onErr) => onSnapshot(collection(db, "rooms", roomId, "items"), onNext, onErr),
+    const itemsCol = collection(db, "rooms", roomId, "items");
+    const source = seasonId === null ? itemsCol : query(itemsCol, where("seasonId", "==", seasonId));
+
+    return subscribeWithRetry<QuerySnapshot>(
+      (onNext, onErr) => onSnapshot(source, onNext, onErr),
       (snapshot) => {
-        setItems(
-          snapshot.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<RoomItem, "id">) })),
-        );
-        setLoading(false);
+        setState({
+          key,
+          items: snapshot.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<RoomItem, "id">) })),
+        });
       },
-      () => {
-        setItems([]);
-        setLoading(false);
-      },
+      () => setState({ key, items: [] }),
     );
+  }, [roomId, seasonId]);
 
-    return unsubscribe;
-  }, [roomId]);
+  const key = roomId && seasonId !== undefined ? `${roomId}/${seasonId ?? "all"}` : null;
+  const ready = key !== null && state.key === key;
+  return { items: ready ? state.items : [], loading: key !== null && !ready };
+}
 
-  return { items: roomId ? items : [], loading: roomId ? loading : false };
+/** A single item (its season is needed to know whether it is still editable). */
+export function useItem(roomId: string | undefined, itemId: string | undefined) {
+  const [state, setState] = useState<{ key: string | null; item: RoomItem | null }>({
+    key: null,
+    item: null,
+  });
+
+  useEffect(() => {
+    if (!roomId || !itemId) return;
+    const key = `${roomId}/${itemId}`;
+
+    return subscribeWithRetry<DocumentSnapshot>(
+      (onNext, onErr) => onSnapshot(doc(db, "rooms", roomId, "items", itemId), onNext, onErr),
+      (snapshot) =>
+        setState({
+          key,
+          item: snapshot.exists()
+            ? { id: snapshot.id, ...(snapshot.data() as Omit<RoomItem, "id">) }
+            : null,
+        }),
+      () => setState({ key, item: null }),
+    );
+  }, [roomId, itemId]);
+
+  const key = roomId && itemId ? `${roomId}/${itemId}` : null;
+  const ready = key !== null && state.key === key;
+  return { item: ready ? state.item : null, loading: key !== null && !ready };
 }
 
 export function useItemVotes(roomId: string | undefined, itemId: string | undefined) {
@@ -183,8 +226,10 @@ export function useMyVote(
 // Subscribes to every item's votes subcollection individually (avoids a
 // collectionGroup query across "votes", which has proven unreliable for
 // this project — see the "Minhas Salas" fix). Fine for the small item
-// counts a friend-group room realistically has.
-export function useAllItemVotes(roomId: string | undefined, itemIds: string[]) {
+// counts a friend-group room realistically has. With `live = false` (closed
+// seasons, which can no longer change) each item's votes are read once
+// instead of kept under a realtime listener.
+export function useAllItemVotes(roomId: string | undefined, itemIds: string[], live = true) {
   const [votesByItem, setVotesByItem] = useState<Record<string, ItemVote[]>>({});
   const unsubsRef = useRef<Record<string, () => void>>({});
 
@@ -213,16 +258,28 @@ export function useAllItemVotes(roomId: string | undefined, itemIds: string[]) {
 
     for (const id of currentIds) {
       if (unsubs[id]) continue;
-      unsubs[id] = onSnapshot(
-        collection(db, "rooms", roomId, "items", id, "votes"),
-        (snapshot) => {
-          setVotesByItem((prev) => ({
-            ...prev,
-            [id]: snapshot.docs.map((d) => d.data() as ItemVote),
-          }));
-        },
-      );
+      const votesCol = collection(db, "rooms", roomId, "items", id, "votes");
+      const setVotes = (votes: ItemVote[]) =>
+        setVotesByItem((prev) => ({ ...prev, [id]: votes }));
+
+      if (live) {
+        unsubs[id] = onSnapshot(votesCol, (snapshot) =>
+          setVotes(snapshot.docs.map((d) => d.data() as ItemVote)),
+        );
+      } else {
+        let cancelled = false;
+        getDocs(votesCol)
+          .then((snapshot) => {
+            if (!cancelled) setVotes(snapshot.docs.map((d) => d.data() as ItemVote));
+          })
+          .catch(() => {});
+        unsubs[id] = () => {
+          cancelled = true;
+        };
+      }
     }
+    // `live` is intentionally read only when an item is first subscribed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [roomId, key]);
 
   // Unmount-only cleanup.

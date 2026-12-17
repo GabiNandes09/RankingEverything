@@ -6,15 +6,18 @@ import {
   getDoc,
   getDocs,
   onSnapshot,
+  query,
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
   type DocumentSnapshot,
   type QuerySnapshot,
   type Timestamp,
 } from "firebase/firestore";
 import { useEffect, useState } from "react";
 import { db, subscribeWithRetry } from "./firebase";
+import { buildSeasonData, newSeasonRef, type ResolvedSeason } from "./seasons";
 
 export type RatingScale = "0-10" | "0-5-stars";
 export type MemberRole = "owner" | "admin" | "member";
@@ -26,6 +29,8 @@ export interface Room {
   ratingScale: RatingScale;
   code: string;
   ownerId: string;
+  /** Rooms created before seasons existed have no current season (legacy). */
+  currentSeasonId?: string | null;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
   deletedAt?: Timestamp | null;
@@ -61,10 +66,16 @@ async function generateUniqueRoomCode(): Promise<string> {
 
 export async function createRoom(
   user: User,
-  input: { name: string; category: string; ratingScale: RatingScale },
+  input: {
+    name: string;
+    category: string;
+    ratingScale: RatingScale;
+    season: ResolvedSeason;
+  },
 ): Promise<string> {
   const code = await generateUniqueRoomCode();
   const roomRef = doc(collection(db, "rooms"));
+  const seasonRef = newSeasonRef(roomRef.id);
 
   // The room doc is created first and awaited so the follow-up writes
   // (which check its data via security rules) see it as committed.
@@ -74,6 +85,7 @@ export async function createRoom(
     ratingScale: input.ratingScale,
     code,
     ownerId: user.uid,
+    currentSeasonId: seasonRef.id,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
     deletedAt: null,
@@ -100,6 +112,9 @@ export async function createRoom(
       role: "owner" satisfies MemberRole,
     }),
   ]);
+
+  // The season's rules require the owner's member doc, so it goes last.
+  await setDoc(seasonRef, buildSeasonData(input.season, input.ratingScale));
 
   return roomRef.id;
 }
@@ -361,18 +376,25 @@ export async function deleteRoom(roomId: string): Promise<void> {
 }
 
 // Live item/member counts for a room card in "Minhas Salas". Each visible
-// room gets its own two small listeners (same reasoning as elsewhere in
+// room gets its own few small listeners (same reasoning as elsewhere in
 // this file: direct subcollection reads instead of a collectionGroup
 // query), which is fine for the handful of rooms a friend group has.
+// Items are counted for the room's current season only; the room doc is
+// watched to know which one that is (`undefined` = not known yet, `null` =
+// legacy room without seasons, where every item counts).
 export function useRoomCounts(roomId: string) {
+  const [currentSeasonId, setCurrentSeasonId] = useState<string | null | undefined>(undefined);
   const [itemCount, setItemCount] = useState<number | null>(null);
   const [memberCount, setMemberCount] = useState<number | null>(null);
 
   useEffect(() => {
-    const unsubItems = onSnapshot(
-      collection(db, "rooms", roomId, "items"),
-      (snapshot) => setItemCount(snapshot.size),
-      () => setItemCount(null),
+    const unsubRoom = onSnapshot(
+      doc(db, "rooms", roomId),
+      (snapshot) =>
+        setCurrentSeasonId(
+          (snapshot.data() as Partial<Room> | undefined)?.currentSeasonId ?? null,
+        ),
+      () => setCurrentSeasonId(null),
     );
     const unsubMembers = onSnapshot(
       collection(db, "rooms", roomId, "members"),
@@ -380,10 +402,22 @@ export function useRoomCounts(roomId: string) {
       () => setMemberCount(null),
     );
     return () => {
-      unsubItems();
+      unsubRoom();
       unsubMembers();
     };
   }, [roomId]);
 
-  return { itemCount, memberCount };
+  useEffect(() => {
+    if (currentSeasonId === undefined) return;
+
+    const itemsCol = collection(db, "rooms", roomId, "items");
+    const source = currentSeasonId ? query(itemsCol, where("seasonId", "==", currentSeasonId)) : itemsCol;
+    return onSnapshot(
+      source,
+      (snapshot) => setItemCount(snapshot.size),
+      () => setItemCount(null),
+    );
+  }, [roomId, currentSeasonId]);
+
+  return { itemCount, memberCount, currentSeasonId };
 }
